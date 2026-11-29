@@ -3,6 +3,85 @@
 
   const MG = (window.MonocGraphia = window.MonocGraphia || { plugins: {} });
 
+  /* --- core.js を編集せずに必要なメソッドだけ自動追加 --- */
+  if (MG.PaintKernel && !MG.PaintKernel.prototype.exportProjectData) {
+    Object.assign(MG.PaintKernel.prototype, {
+      createThumbnail(maxSide = 360) {
+        const flat = this.composeFlatCanvas();
+        const ratio = Math.min(maxSide / this.docW, maxSide / this.docH, 1);
+        const tw = Math.max(1, Math.round(this.docW * ratio));
+        const th = Math.max(1, Math.round(this.docH * ratio));
+        const thumb = this._makeCanvas(tw, th);
+        thumb.getContext('2d').drawImage(flat, 0, 0, tw, th);
+        return thumb.toDataURL('image/jpeg', 0.82);
+      },
+
+      exportProjectData() {
+        return {
+          app: 'MONOC GRAPHIA',
+          version: 1,
+          width: this.docW,
+          height: this.docH,
+          bgColor: this.state.bgColor,
+          vectors: this.vectors,
+          layers: this.layers.map(l => ({
+            id: l.id,
+            name: l.name,
+            visible: l.visible,
+            opacity: l.opacity,
+            png: l.canvas.toDataURL('image/png')
+          }))
+        };
+      },
+
+      async importProjectData(data, name, handle = null) {
+        if (!data || !Array.isArray(data.layers)) throw new Error('無効なプロジェクトファイルです');
+        this.docW = data.width || 1280;
+        this.docH = data.height || 800;
+        this.tempCanvas.width = this.docW;
+        this.tempCanvas.height = this.docH;
+        this.state.bgColor = data.bgColor || '#FFFFFF';
+
+        const restored = [];
+        for (const sl of data.layers) {
+          const c = this._makeCanvas(this.docW, this.docH);
+          const ctx = c.getContext('2d', { willReadFrequently: true });
+          if (sl.png) {
+            await new Promise((res, rej) => {
+              const img = new Image();
+              img.onload = () => { ctx.drawImage(img, 0, 0); res(); };
+              img.onerror = rej;
+              img.src = sl.png;
+            });
+          }
+          restored.push({
+            id: sl.id,
+            name: sl.name,
+            visible: sl.visible !== false,
+            opacity: sl.opacity ?? 1,
+            canvas: c,
+            ctx
+          });
+        }
+
+        this.layers = restored;
+        this.vectors = Array.isArray(data.vectors) ? data.vectors : [];
+        this.state.activeLayerId = restored[0]?.id || null;
+        this.state.selectedVectorId = null;
+        this.state.fileName = name;
+        this.state.fileHandle = handle;
+        this.history = [];
+        this.historyIndex = -1;
+        this.pushHistory(false);
+        this.setDirty(false);
+        this.fitView();
+        this.emit('doc:change');
+        this.emit('state:change', this.state);
+        this.toast(`開きました: ${name}`);
+      }
+    });
+  }
+
   const PRESETS = [
     { name: 'スマホ縦 3:4',  desc: 'イラスト・SNS縦長', w: 1080, h: 1440 },
     { name: '正方形 1:1',    desc: 'アイコン・正方形',   w: 1080, h: 1080 },
@@ -12,7 +91,6 @@
     { name: 'A4 縦',         desc: 'チラシ・一枚絵',     w: 1240, h: 1754 }
   ];
 
-  /* --- IndexedDB で最近の作品をローカル保存（容量上限を気にせずサムネ付き保存） --- */
   const RecentStore = {
     DB_NAME: 'monoc_graphia_db',
     STORE: 'recents',
@@ -57,9 +135,7 @@
         if (all.length > this.MAX) {
           for (const old of all.slice(this.MAX)) await this.remove(old.id);
         }
-      } catch {
-        /* プライベートモード等でDB不可の場合はスキップ */
-      }
+      } catch {}
     },
     async remove(id) {
       try {
@@ -143,8 +219,6 @@
     document.body.appendChild(screen);
 
     const $ = id => screen.querySelector('#' + id);
-
-    // 端末サイズに合わせてカスタム欄の初期値をセット
     const rec = MG.PaintKernel.getRecommendedSize();
     $('home-custom-w').value = rec.w;
     $('home-custom-h').value = rec.h;
@@ -165,7 +239,7 @@
       if (!hasSession) return;
       const id = core.state.projectId || ('P_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6));
       core.state.projectId = id;
-      const entry = {
+      await RecentStore.save({
         id,
         fileName: core.state.fileName,
         width: core.docW,
@@ -173,8 +247,7 @@
         updatedAt: Date.now(),
         thumb: core.createThumbnail(360),
         data: core.exportProjectData()
-      };
-      await RecentStore.save(entry);
+      });
     };
 
     const closeHome = () => {
@@ -185,9 +258,7 @@
     };
 
     const openHome = async () => {
-      if (hasSession && core.state.dirty) {
-        await saveCurrentToRecent();
-      }
+      if (hasSession && core.state.dirty) await saveCurrentToRecent();
       $('home-resume').style.display = hasSession ? 'inline-flex' : 'none';
       screen.classList.remove('hidden');
       await renderRecents();
@@ -272,7 +343,6 @@
       });
     };
 
-    // イベント連携
     $('home-resume').onclick = closeHome;
     $('home-open-local').onclick = () => core.emit('file:request-open');
     $('home-swap').onclick = () => {
@@ -286,7 +356,6 @@
       startNewCanvas(w, h, $('home-custom-title').value, $('home-custom-bg').value);
     };
 
-    // トップバー左上のロゴクリックでホーム画面へ戻る
     const brandBtn = document.querySelector('#topbar .brand');
     if (brandBtn) {
       brandBtn.style.cursor = 'pointer';
@@ -294,7 +363,6 @@
       brandBtn.addEventListener('click', openHome);
     }
 
-    // 保存・ファイル読み込み時に「最近使った作品」を自動更新
     core.on('project:saved', () => { hasSession = true; saveCurrentToRecent(); });
     core.on('project:loaded', () => { closeHome(); saveCurrentToRecent(); });
     core.on('home:open', openHome);
