@@ -13,6 +13,7 @@
   app.use(plugins.TopControlsPlugin);
   app.use(plugins.FileStoragePlugin);
   app.use(plugins.RightPanelPlugin);
+  app.use(plugins.HomeScreenPlugin);
 
   app.selectTool('pen');
   window.monocApp = app;
