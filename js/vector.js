@@ -92,7 +92,7 @@
         { id: 'e',  lx: hw,  ly: 0   }, { id: 'se', lx: hw, ly: hh }, { id: 's', lx: 0, ly: hh },
         { id: 'sw', lx: -hw, ly: hh  }, { id: 'w', lx: -hw, ly: 0  }
       ];
-      pts.push({ id: 'rot', lx: 0, ly: -(hh + 24 / core.view.scale) });
+      pts.push({ id: 'rot', lx: 0, ly: -(hh + 28 / core.view.scale) });
       return pts.map(h => {
         const w = toWorld(v, h.lx, h.ly);
         const s = core.docToScreen(w.x, w.y);
@@ -100,12 +100,12 @@
       });
     };
 
-    const hitTestVector = (x, y) => {
+    const hitTestVector = (x, y, isTouch) => {
       for (let i = core.vectors.length - 1; i >= 0; i--) {
         const v = core.vectors[i];
         if (!v.visible) continue;
         const l = toLocal(v, x, y);
-        const pad = Math.max(6, (v.strokeWidth || 0) / 2) / core.view.scale;
+        const pad = (isTouch ? 16 : Math.max(6, (v.strokeWidth || 0) / 2)) / core.view.scale;
         if (Math.abs(l.x) <= v.w / 2 + pad && Math.abs(l.y) <= v.h / 2 + pad) return v;
       }
       return null;
@@ -115,9 +115,11 @@
       id: 'select', label: '選択 / 変形', icon: '↖', shortcut: 'v',
       onDown(c, pt) {
         changed = false;
+        const isTouch = pt.pointerType === 'touch';
+        const hitRadius = isTouch ? 18 : 10;
         const sel = c.getSelectedVector();
         if (sel) {
-          const hitH = getHandles(sel).find(h => Math.hypot(h.sx - pt.sx, h.sy - pt.sy) <= 9);
+          const hitH = getHandles(sel).find(h => Math.hypot(h.sx - pt.sx, h.sy - pt.sy) <= hitRadius);
           if (hitH) {
             mode = hitH.id === 'rot' ? 'rotate' : 'resize';
             handle = hitH.id;
@@ -126,7 +128,7 @@
             return;
           }
         }
-        const hit = hitTestVector(pt.x, pt.y);
+        const hit = hitTestVector(pt.x, pt.y, isTouch);
         if (hit) {
           c.setState({ selectedVectorId: hit.id });
           mode = 'move';
@@ -177,10 +179,12 @@
       const corners = ['nw', 'ne', 'se', 'sw'].map(id => hs.find(h => h.id === id));
       const topMid = hs.find(h => h.id === 'n');
       const rotH = hs.find(h => h.id === 'rot');
+      const isMobile = window.innerWidth <= 820;
+      const sz = isMobile ? 6 : 4;
 
       ctx.save();
       ctx.strokeStyle = '#4D8DFF';
-      ctx.lineWidth = 1.25;
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.moveTo(corners[0].sx, corners[0].sy);
       corners.slice(1).forEach(p => ctx.lineTo(p.sx, p.sy));
@@ -196,9 +200,9 @@
         ctx.beginPath();
         ctx.fillStyle = '#181A1E';
         ctx.strokeStyle = '#4D8DFF';
-        ctx.lineWidth = 1.5;
-        if (h.id === 'rot') ctx.arc(h.sx, h.sy, 5, 0, Math.PI * 2);
-        else ctx.rect(h.sx - 4, h.sy - 4, 8, 8);
+        ctx.lineWidth = 1.6;
+        if (h.id === 'rot') ctx.arc(h.sx, h.sy, sz + 1, 0, Math.PI * 2);
+        else ctx.rect(h.sx - sz, h.sy - sz, sz * 2, sz * 2);
         ctx.fill();
         ctx.stroke();
       }
