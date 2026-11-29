@@ -26,7 +26,7 @@
       return c;
     };
 
-    // 2) リサイズ時にサイズをキャッシュ＆過剰なDPR(3倍など)を最大2倍に抑えて負荷軽減
+    // 2) リサイズ時にサイズをキャッシュ＆過剰なDPRを最大2倍に抑えて負荷軽減
     P._resizeViewport = function () {
       const r = this.stage.getBoundingClientRect();
       this._stageW = r.width;
@@ -76,7 +76,6 @@
       ctx.translate(this.view.x, this.view.y);
       ctx.scale(this.view.scale, this.view.scale);
 
-      // アートボード背景（shadowBlurの代わりに軽量な1px枠線で境界を表現）
       ctx.fillStyle = this.state.bgColor;
       ctx.fillRect(0, 0, this.docW, this.docH);
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
@@ -140,17 +139,20 @@
         background: rgba(24, 26, 30, 0.96); border: 1px solid #2B2F36;
         border-radius: 10px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
         overflow-x: auto; white-space: nowrap;
+        -webkit-overflow-scrolling: touch;
       }
       .mg-float-bar.show { display: flex; }
       .mg-qbtn {
-        padding: 6px 10px; border-radius: 6px; font-size: 12px;
+        padding: 6px 9px; border-radius: 6px; font-size: 12px;
         color: #EAECEF; background: #111214; border: 1px solid #2B2F36;
         flex-shrink: 0; cursor: pointer;
       }
       .mg-qbtn.active { background: rgba(77, 141, 255, 0.22); border-color: #4D8DFF; color: #fff; }
+      .mg-qbtn.taper-btn { padding: 5px 7px; font-size: 11px; color: #8E95A2; }
+      .mg-qbtn.taper-btn.active { color: #fff; background: rgba(77, 141, 255, 0.28); border-color: #4D8DFF; }
       .mg-qbtn.danger { color: #ff7a7a; border-color: rgba(224, 90, 90, 0.45); }
-      .mg-qrange { width: 108px; accent-color: #4D8DFF; cursor: pointer; }
-      .mg-qval { min-width: 38px; text-align: right; font-size: 11px; color: #EAECEF; font-variant-numeric: tabular-nums; }
+      .mg-qrange { width: 96px; accent-color: #4D8DFF; cursor: pointer; flex-shrink: 0; }
+      .mg-qval { min-width: 36px; text-align: right; font-size: 11px; color: #EAECEF; font-variant-numeric: tabular-nums; flex-shrink: 0; }
       .mg-qsep { width: 1px; height: 18px; background: #2B2F36; flex-shrink: 0; }
     `;
     document.head.appendChild(st);
@@ -179,14 +181,12 @@
   };
 
   /* =========================================================
-   * 4. 高速直接描画ブラシ・消しゴムプラグイン
+   * 4. 高速ブラシ（入り・抜き対応）＆ 消しゴムプラグイン
    * ========================================================= */
   MG.plugins.DrawToolsPlugin = function DrawToolsPlugin(core) {
-    // タッチ端末（iPad含む）はメモリ節約のため履歴上限を15件に最適化
     const isTouchDevice = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
     if (isTouchDevice) core.maxHistory = 15;
 
-    // iPad Safari特有のジェスチャー割り込み（長押し選択・ページ拡大・スクロール）をキャンバス上のみ防止
     const preventStageTouch = e => {
       if (e.target && e.target.closest && e.target.closest('.mg-float-bar')) return;
       e.preventDefault();
@@ -197,15 +197,21 @@
     core.stage.addEventListener('gesturechange', preventStageTouch, { passive: false });
 
     const toolSizes = { pen: 14, eraser: 48 };
-    let brushMode = 'pen'; // 'pen' | 'marker' | 'soft'
+    let brushMode = 'gpen'; // 'pen' | 'gpen' | 'fude' | 'marker' | 'soft'
+    let taperIn = true;     // 描き始めを細く
+    let taperOut = true;    // 描き終わりを細く
     let currentTool = core.state.toolId;
 
     let pts = [];
+    let smoothSpeed = 0;
+    let totalDist = 0;
     let activeMode = null;     // 'pen' | 'eraser'
-    let strokeStrategy = null; // 'direct' | 'temp' | 'partial-erase'
+    let strokeStrategy = null; // 'direct' | 'temp' | 'taper' | 'partial-erase'
     let activeLayer = null;
     let baseBuf = null;
     let maskBuf = null;
+
+    const isTaperMode = m => m === 'gpen' || m === 'fude';
 
     const ensureBuf = (buf, w, h) => {
       if (!buf) buf = document.createElement('canvas');
@@ -216,13 +222,33 @@
       return buf;
     };
 
-    const getStrokeSize = (c, pt, isEraser) => {
-      const base = Math.max(1, c.state.size || (isEraser ? 48 : 14));
+    const getBaseSize = (c, isEraser) => Math.max(1, c.state.size || (isEraser ? 48 : 14));
+
+    const getNormalStrokeSize = (c, pt, isEraser) => {
+      const base = getBaseSize(c, isEraser);
       if (isEraser) return base;
       if (pt.pointerType === 'pen' && pt.pressure > 0 && pt.pressure <= 1) {
         return Math.max(1, base * (0.4 + pt.pressure * 0.9));
       }
       return base;
+    };
+
+    // 速度・筆圧から「入り・抜き」ブラシの素の太さを算出
+    const calcDynamicSize = (base, pt, speed, mode) => {
+      let factor = 1;
+      if (pt.pointerType === 'pen' && pt.pressure > 0 && pt.pressure <= 1) {
+        // Apple Pencil等の筆圧
+        factor = mode === 'fude'
+          ? (0.18 + Math.pow(pt.pressure, 1.1) * 1.25)
+          : (0.28 + pt.pressure * 0.95);
+      } else {
+        // 指・マウス：ゆっくり描くと太く、速く払うと細く
+        const norm = Math.min(1, speed / (mode === 'fude' ? 1.8 : 2.6));
+        factor = mode === 'fude'
+          ? (1.28 - norm * 0.88)
+          : (1.06 - norm * 0.42);
+      }
+      return Math.max(0.8, base * factor);
     };
 
     // shadowBlurを使わない高速ソフト（ぼかし）スタンプ
@@ -254,6 +280,100 @@
         const t = i / count;
         drawSoftDot(ctx, a.x + dx * t, a.y + dy * t, sz, color);
       }
+    };
+
+    // 可変幅セグメント（太さ r0 -> r1 を滑らかな台形＋丸端で繋ぐ高速描画）
+    const drawVariableSeg = (ctx, a, b, r0, r1, color) => {
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const d = Math.hypot(dx, dy);
+      ctx.fillStyle = color;
+      if (d < 0.01) {
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, Math.max(0.4, r1), 0, Math.PI * 2);
+        ctx.fill();
+        return;
+      }
+      const nx = -dy / d;
+      const ny = dx / d;
+      ctx.beginPath();
+      ctx.moveTo(a.x + nx * r0, a.y + ny * r0);
+      ctx.lineTo(b.x + nx * r1, b.y + ny * r1);
+      ctx.lineTo(b.x - nx * r1, b.y - ny * r1);
+      ctx.lineTo(a.x - nx * r0, a.y - ny * r0);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, Math.max(0.4, r1), 0, Math.PI * 2);
+      ctx.fill();
+    };
+
+    // 描き終わり時にストローク全体へ綺麗な「入り・抜き」を適用して1本に清書
+    const renderFullTaperStroke = (ctx, points, base, color, mode) => {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.globalAlpha = 1;
+
+      if (points.length === 1) {
+        const r = Math.max(0.8, (points[0].rawSize || base) * (taperIn ? 0.4 : 0.5));
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(points[0].x, points[0].y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        return;
+      }
+
+      const len = points[points.length - 1].dist;
+      const targetIn = Math.max(22, base * (mode === 'fude' ? 4.5 : 3.2));
+      const targetOut = Math.max(28, base * (mode === 'fude' ? 6.0 : 4.2));
+      const inDist = taperIn ? Math.min(targetIn, len * 0.45) : 0;
+      const outDist = taperOut ? Math.min(targetOut, len * 0.5) : 0;
+
+      const calcRadiusAt = p => {
+        let scale = 1;
+        if (inDist > 0 && p.dist < inDist) {
+          const t = p.dist / inDist;
+          // 滑らかに太くなるイージング（最小10%）
+          scale *= 0.1 + 0.9 * (1 - Math.pow(1 - t, 1.8));
+        }
+        const rem = len - p.dist;
+        if (outDist > 0 && rem < outDist) {
+          const t = rem / outDist;
+          // 先端に向かってスッと尖る抜き（最小5%）
+          scale *= 0.05 + 0.95 * Math.pow(t, 1.45);
+        }
+        return Math.max(0.45, (p.rawSize * scale) / 2);
+      };
+
+      let prevR = calcRadiusAt(points[0]);
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(points[0].x, points[0].y, prevR, 0, Math.PI * 2);
+      ctx.fill();
+
+      for (let i = 1; i < points.length; i++) {
+        const curR = calcRadiusAt(points[i]);
+        drawVariableSeg(ctx, points[i - 1], points[i], prevR, curR, color);
+        prevR = curR;
+      }
+
+      // 抜きがONで勢いよく払ったときは、終端方向へわずかに細い払い先を添える
+      if (taperOut && points.length >= 2 && len > 10) {
+        const last = points[points.length - 1];
+        const prev = points[Math.max(0, points.length - 3)];
+        const dx = last.x - prev.x;
+        const dy = last.y - prev.y;
+        const d = Math.hypot(dx, dy);
+        if (d > 1) {
+          const tailLen = Math.min(base * (mode === 'fude' ? 1.4 : 0.9), d * 0.65);
+          const tip = { x: last.x + (dx / d) * tailLen, y: last.y + (dy / d) * tailLen };
+          drawVariableSeg(ctx, last, tip, prevR, 0.35, color);
+        }
+      }
+
+      ctx.restore();
     };
 
     const drawDot = (ctx, pt, sz, color, mode, composite = 'source-over') => {
@@ -290,7 +410,6 @@
       ctx.restore();
     };
 
-    // 半透明消しゴム用：変化した局所矩形だけ合成（全画面コピーを回避）
     const compositePartialErase = (c, a, b, sz) => {
       if (!activeLayer || !baseBuf || !maskBuf) return;
       const pad = Math.ceil(sz / 2) + 4;
@@ -325,16 +444,17 @@
       const isOpaque = c.state.opacity >= 0.99;
       activeMode = modeName;
       activeLayer = layer;
-      pts = [pt];
+      smoothSpeed = 0;
+      totalDist = 0;
 
-      // 描画戦略の選択（全画面毎フレームコピーを完全排除）
       if (isEraser) {
         strokeStrategy = isOpaque ? 'direct' : 'partial-erase';
+      } else if (isTaperMode(brushMode)) {
+        strokeStrategy = 'taper';
       } else {
         strokeStrategy = (isOpaque && brushMode === 'pen') ? 'direct' : 'temp';
       }
 
-      // 2本指ピンチ時の巻き戻し用に描き始めの1回だけ退避（GPU間コピーで超高速）
       if (strokeStrategy === 'direct' || strokeStrategy === 'partial-erase') {
         baseBuf = ensureBuf(baseBuf, c.docW, c.docH);
         const bctx = baseBuf.getContext('2d');
@@ -342,28 +462,48 @@
         bctx.drawImage(layer.canvas, 0, 0);
       }
 
-      const sz = getStrokeSize(c, pt, isEraser);
+      if (strokeStrategy === 'taper') {
+        const base = getBaseSize(c, false);
+        const rawSize = calcDynamicSize(base, pt, 0, brushMode);
+        const startR = Math.max(0.5, (rawSize * (taperIn ? 0.14 : 1)) / 2);
+        const p0 = { x: pt.x, y: pt.y, t: performance.now(), dist: 0, rawSize, liveR: startR };
+        pts = [p0];
 
-      if (strokeStrategy === 'direct') {
-        c._hasTempStroke = false;
-        drawDot(
-          layer.ctx, pt, sz,
-          isEraser ? '#000' : c.state.color,
-          'pen',
-          isEraser ? 'destination-out' : 'source-over'
-        );
-      } else if (strokeStrategy === 'temp') {
         c.tempCtx.clearRect(0, 0, c.docW, c.docH);
         c._hasTempStroke = true;
-        c._tempAlpha = brushMode === 'marker' ? Math.min(c.state.opacity, 0.5) : c.state.opacity;
-        drawDot(c.tempCtx, pt, sz, c.state.color, brushMode, 'source-over');
-      } else if (strokeStrategy === 'partial-erase') {
-        c._hasTempStroke = false;
-        maskBuf = ensureBuf(maskBuf, c.docW, c.docH);
-        const mctx = maskBuf.getContext('2d');
-        mctx.clearRect(0, 0, c.docW, c.docH);
-        drawDot(mctx, pt, sz, '#000', 'pen', 'source-over');
-        compositePartialErase(c, pt, pt, sz);
+        c._tempAlpha = c.state.opacity;
+        c.tempCtx.save();
+        c.tempCtx.globalCompositeOperation = 'source-over';
+        c.tempCtx.globalAlpha = 1;
+        c.tempCtx.fillStyle = c.state.color;
+        c.tempCtx.beginPath();
+        c.tempCtx.arc(p0.x, p0.y, startR, 0, Math.PI * 2);
+        c.tempCtx.fill();
+        c.tempCtx.restore();
+      } else {
+        pts = [pt];
+        const sz = getNormalStrokeSize(c, pt, isEraser);
+        if (strokeStrategy === 'direct') {
+          c._hasTempStroke = false;
+          drawDot(
+            layer.ctx, pt, sz,
+            isEraser ? '#000' : c.state.color,
+            'pen',
+            isEraser ? 'destination-out' : 'source-over'
+          );
+        } else if (strokeStrategy === 'temp') {
+          c.tempCtx.clearRect(0, 0, c.docW, c.docH);
+          c._hasTempStroke = true;
+          c._tempAlpha = brushMode === 'marker' ? Math.min(c.state.opacity, 0.5) : c.state.opacity;
+          drawDot(c.tempCtx, pt, sz, c.state.color, brushMode, 'source-over');
+        } else if (strokeStrategy === 'partial-erase') {
+          c._hasTempStroke = false;
+          maskBuf = ensureBuf(maskBuf, c.docW, c.docH);
+          const mctx = maskBuf.getContext('2d');
+          mctx.clearRect(0, 0, c.docW, c.docH);
+          drawDot(mctx, pt, sz, '#000', 'pen', 'source-over');
+          compositePartialErase(c, pt, pt, sz);
+        }
       }
 
       c.render();
@@ -375,22 +515,54 @@
 
       const isEraser = modeName === 'eraser';
       const prev = pts[pts.length - 1];
-      pts.push(pt);
-      const sz = getStrokeSize(c, pt, isEraser);
 
-      if (strokeStrategy === 'direct') {
-        drawSeg(
-          activeLayer.ctx, prev, pt, sz,
-          isEraser ? '#000' : c.state.color,
-          'pen',
-          isEraser ? 'destination-out' : 'source-over'
-        );
-      } else if (strokeStrategy === 'temp') {
-        drawSeg(c.tempCtx, prev, pt, sz, c.state.color, brushMode, 'source-over');
-      } else if (strokeStrategy === 'partial-erase') {
-        const mctx = maskBuf.getContext('2d');
-        drawSeg(mctx, prev, pt, sz, '#000', 'pen', 'source-over');
-        compositePartialErase(c, prev, pt, sz);
+      if (strokeStrategy === 'taper') {
+        const now = performance.now();
+        const segDist = Math.hypot(pt.x - prev.x, pt.y - prev.y);
+        if (segDist < 0.8) return; // 微小な揺れを間引いて滑らかに
+
+        const dt = Math.max(4, now - prev.t);
+        const instSpeed = segDist / dt;
+        smoothSpeed = smoothSpeed * 0.72 + instSpeed * 0.28;
+        totalDist += segDist;
+
+        const base = getBaseSize(c, false);
+        const rawSize = calcDynamicSize(base, pt, smoothSpeed, brushMode);
+
+        // 描画中も「入り」をリアルタイム反映
+        const inTarget = Math.max(22, base * (brushMode === 'fude' ? 4.5 : 3.2));
+        let liveScale = 1;
+        if (taperIn && totalDist < inTarget) {
+          const t = totalDist / inTarget;
+          liveScale = 0.12 + 0.88 * (1 - Math.pow(1 - t, 1.8));
+        }
+        const liveR = Math.max(0.5, (rawSize * liveScale) / 2);
+
+        const cur = { x: pt.x, y: pt.y, t: now, dist: totalDist, rawSize, liveR };
+        pts.push(cur);
+
+        c.tempCtx.save();
+        c.tempCtx.globalCompositeOperation = 'source-over';
+        c.tempCtx.globalAlpha = 1;
+        drawVariableSeg(c.tempCtx, prev, cur, prev.liveR, cur.liveR, c.state.color);
+        c.tempCtx.restore();
+      } else {
+        pts.push(pt);
+        const sz = getNormalStrokeSize(c, pt, isEraser);
+        if (strokeStrategy === 'direct') {
+          drawSeg(
+            activeLayer.ctx, prev, pt, sz,
+            isEraser ? '#000' : c.state.color,
+            'pen',
+            isEraser ? 'destination-out' : 'source-over'
+          );
+        } else if (strokeStrategy === 'temp') {
+          drawSeg(c.tempCtx, prev, pt, sz, c.state.color, brushMode, 'source-over');
+        } else if (strokeStrategy === 'partial-erase') {
+          const mctx = maskBuf.getContext('2d');
+          drawSeg(mctx, prev, pt, sz, '#000', 'pen', 'source-over');
+          compositePartialErase(c, prev, pt, sz);
+        }
       }
 
       c.render();
@@ -400,13 +572,25 @@
       if (activeMode !== modeName) return;
       const strat = strokeStrategy;
       const layer = activeLayer;
+      const strokePts = pts;
 
       activeMode = null;
       strokeStrategy = null;
       activeLayer = null;
       pts = [];
 
-      if (strat === 'temp' && layer && layer.visible) {
+      if (strat === 'taper' && layer && layer.visible) {
+        // 描き終わりに「入り・抜き」を綺麗に清書してからレイヤーへ焼き込み
+        c.tempCtx.clearRect(0, 0, c.docW, c.docH);
+        renderFullTaperStroke(c.tempCtx, strokePts, getBaseSize(c, false), c.state.color, brushMode);
+
+        layer.ctx.save();
+        layer.ctx.globalCompositeOperation = 'source-over';
+        layer.ctx.globalAlpha = c.state.opacity;
+        layer.ctx.drawImage(c.tempCanvas, 0, 0);
+        layer.ctx.restore();
+        c.tempCtx.clearRect(0, 0, c.docW, c.docH);
+      } else if (strat === 'temp' && layer && layer.visible) {
         layer.ctx.save();
         layer.ctx.globalCompositeOperation = 'source-over';
         layer.ctx.globalAlpha = c._tempAlpha != null ? c._tempAlpha : c.state.opacity;
@@ -467,18 +651,25 @@
       onUp(c) { endStroke(c, 'eraser'); }
     });
 
-    /* --- クイック操作バー（太さ & ブラシ種類） --- */
+    /* --- クイック操作バー（ブラシ種類・入り/抜き・太さ） --- */
     const bar = document.createElement('div');
     bar.className = 'mg-float-bar';
     bar.id = 'mg-draw-quickbar';
     bar.innerHTML = `
       <div id="mg-brush-modes" style="display:flex;gap:4px;">
-        <button class="mg-qbtn active" data-bm="pen">ペン</button>
-        <button class="mg-qbtn" data-bm="marker">マーカー</button>
-        <button class="mg-qbtn" data-bm="soft">ぼかし</button>
+        <button class="mg-qbtn active" data-bm="gpen" title="描き始め・終わりが細くなるペン">Gペン</button>
+        <button class="mg-qbtn" data-bm="fude" title="強弱のある筆ペン">筆ペン</button>
+        <button class="mg-qbtn" data-bm="pen" title="均一な太さの丸ペン">丸ペン</button>
+        <button class="mg-qbtn" data-bm="marker" title="半透明マーカー">マーカー</button>
+        <button class="mg-qbtn" data-bm="soft" title="やわらかいぼかし">ぼかし</button>
+      </div>
+      <div id="mg-taper-opts" style="display:flex;gap:3px;align-items:center;">
+        <div class="mg-qsep"></div>
+        <button class="mg-qbtn taper-btn active" id="mg-taper-in" title="描き始めを細くする">入</button>
+        <button class="mg-qbtn taper-btn active" id="mg-taper-out" title="描き終わりを細くする">抜</button>
       </div>
       <div class="mg-qsep" id="mg-brush-sep"></div>
-      <span style="font-size:11px;color:#8E95A2;" id="mg-size-lbl">太さ</span>
+      <span style="font-size:11px;color:#8E95A2;flex-shrink:0;" id="mg-size-lbl">太さ</span>
       <input type="range" class="mg-qrange" id="mg-qsize" min="1" max="160" value="14">
       <span class="mg-qval" id="mg-qsize-val">14px</span>
     `;
@@ -490,15 +681,37 @@
     const qSize = bar.querySelector('#mg-qsize');
     const qVal = bar.querySelector('#mg-qsize-val');
     const modesBox = bar.querySelector('#mg-brush-modes');
+    const taperBox = bar.querySelector('#mg-taper-opts');
+    const btnIn = bar.querySelector('#mg-taper-in');
+    const btnOut = bar.querySelector('#mg-taper-out');
     const sep = bar.querySelector('#mg-brush-sep');
     const sizeLbl = bar.querySelector('#mg-size-lbl');
+
+    const updateModeUI = () => {
+      bar.querySelectorAll('[data-bm]').forEach(b => b.classList.toggle('active', b.dataset.bm === brushMode));
+      const showTaper = core.state.toolId === 'pen' && isTaperMode(brushMode);
+      taperBox.style.display = showTaper ? 'flex' : 'none';
+      btnIn.classList.toggle('active', taperIn);
+      btnOut.classList.toggle('active', taperOut);
+    };
 
     bar.querySelectorAll('[data-bm]').forEach(btn => {
       btn.onclick = () => {
         brushMode = btn.dataset.bm;
-        bar.querySelectorAll('[data-bm]').forEach(b => b.classList.toggle('active', b.dataset.bm === brushMode));
+        updateModeUI();
       };
     });
+
+    btnIn.onclick = () => {
+      taperIn = !taperIn;
+      updateModeUI();
+      core.toast(`描き始めの細さ（入り）: ${taperIn ? 'ON' : 'OFF'}`);
+    };
+    btnOut.onclick = () => {
+      taperOut = !taperOut;
+      updateModeUI();
+      core.toast(`描き終わりの細さ（抜き）: ${taperOut ? 'ON' : 'OFF'}`);
+    };
 
     qSize.oninput = e => {
       const val = +e.target.value;
@@ -534,6 +747,7 @@
       qSize.max = isPen ? 100 : 160;
       qSize.value = core.state.size;
       qVal.textContent = core.state.size + 'px';
+      updateModeUI();
     };
 
     core.on('state:change', syncBar);
