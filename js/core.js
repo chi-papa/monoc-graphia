@@ -47,6 +47,7 @@
       };
 
       this._initDocument(width, height, false);
+      this._bindTitleEditor();
       this._bindCoreEvents();
       this._resizeViewport();
       this.fitView();
@@ -122,6 +123,61 @@
       el.classList.add('show');
       clearTimeout(this._toastTimer);
       this._toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
+    /* --- Inline Title Editor --- */
+    setTitle(rawName) {
+      const trimmed = (rawName || '').trim().replace(/[\\/:*?"<>|]/g, '_');
+      const base = trimmed ? trimmed.replace(/\.mgraph$/i, '') : '無題';
+      const nextFileName = base + '.mgraph';
+      if (this.state.fileName !== nextFileName) {
+        this.state.fileName = nextFileName;
+        this.state.fileHandle = null; // 名前を変えたので次回保存は新しいファイル名で保存
+      }
+      this.setDirty(this.state.dirty);
+    }
+
+    _bindTitleEditor() {
+      const box = document.getElementById('file-status');
+      if (!box) return;
+
+      const openEditor = () => {
+        if (box.querySelector('input')) return;
+        const currentBase = this.state.fileName.replace(/\.mgraph$/i, '');
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'file-title-input';
+        input.value = currentBase;
+        input.placeholder = '作品タイトル';
+
+        box.style.display = 'none';
+        box.parentNode.insertBefore(input, box.nextSibling);
+        input.focus();
+        input.select();
+
+        let done = false;
+        const finish = commit => {
+          if (done) return;
+          done = true;
+          if (commit) {
+            this.setTitle(input.value);
+            this.toast(`タイトルを変更: ${this.state.fileName}`);
+          }
+          input.remove();
+          box.style.display = '';
+        };
+
+        input.addEventListener('keydown', e => {
+          if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+          else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+        });
+        input.addEventListener('blur', () => finish(true));
+      };
+
+      box.addEventListener('click', openEditor);
+      box.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openEditor(); }
+      });
     }
 
     /* --- Document & Layers --- */
@@ -367,6 +423,8 @@
       this.state.dirty = flag;
       document.getElementById('dirty-dot').classList.toggle('show', flag);
       document.getElementById('file-name').textContent = this.state.fileName;
+      const base = this.state.fileName.replace(/\.mgraph$/i, '');
+      document.title = `${flag ? '● ' : ''}${base} - MONOC GRAPHIA`;
     }
 
     /* --- Viewport --- */
@@ -513,7 +571,6 @@
         const pt = getPt(e, true);
         activePointers.set(e.pointerId, { sx: pt.sx, sy: pt.sy });
 
-        // 2本指タッチ検出 → 進行中の描画をキャンセルしてピンチズーム＆パンへ移行
         if (activePointers.size >= 2) {
           if (this.pointer.down) {
             this.pointer.down = false;
@@ -549,7 +606,6 @@
           activePointers.set(e.pointerId, { sx: rawPt.sx, sy: rawPt.sy });
         }
 
-        // 2本指ピンチズーム＆パン更新
         if (pinch && activePointers.size >= 2) {
           const [a, b] = Array.from(activePointers.values());
           const dist = Math.hypot(b.sx - a.sx, b.sy - a.sy) || 1;
