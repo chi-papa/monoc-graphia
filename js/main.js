@@ -2,7 +2,8 @@
   'use strict';
 
   const { PaintKernel, plugins } = window.MonocGraphia;
-  const app = new PaintKernel(1280, 800);
+  const initSize = PaintKernel.getRecommendedSize();
+  const app = new PaintKernel(initSize.w, initSize.h);
 
   app.use(plugins.StabilizerPlugin);
   app.use(plugins.SelectPlugin);
@@ -14,5 +15,5 @@
   app.use(plugins.RightPanelPlugin);
 
   app.selectTool('pen');
-  window.monocApp = app; // デバッグ・外部拡張用
+  window.monocApp = app;
 })();
