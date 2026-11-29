@@ -52,6 +52,15 @@
       this.fitView();
     }
 
+    static getRecommendedSize() {
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      if (vw <= 820) {
+        return vh >= vw ? { w: 1080, h: 1440 } : { w: 1200, h: 900 };
+      }
+      return { w: 1280, h: 800 };
+    }
+
     _makeCanvas(w, h) {
       const c = document.createElement('canvas');
       c.width = w;
@@ -131,6 +140,35 @@
       this.setDirty(markDirty);
       this.emit('doc:change');
       this.render();
+    }
+
+    changeCanvasSize(w, h) {
+      if (this.docW === w && this.docH === h) return;
+      const dx = Math.round((w - this.docW) / 2);
+      const dy = Math.round((h - this.docH) / 2);
+      this.docW = w;
+      this.docH = h;
+      this.tempCanvas.width = w;
+      this.tempCanvas.height = h;
+
+      this.layers = this.layers.map(l => {
+        const c = this._makeCanvas(w, h);
+        const ctx = c.getContext('2d', { willReadFrequently: true });
+        ctx.drawImage(l.canvas, dx, dy);
+        return Object.assign({}, l, { canvas: c, ctx });
+      });
+      this.vectors.forEach(v => {
+        v.x += dx;
+        v.y += dy;
+      });
+
+      this.history = [];
+      this.historyIndex = -1;
+      this.pushHistory(true);
+      this.fitView();
+      this.emit('doc:change');
+      this.emit('state:change', this.state);
+      this.toast(`キャンバスサイズ: ${w} × ${h}`);
     }
 
     addLayer(name, record = true) {
@@ -343,8 +381,9 @@
 
     fitView() {
       const r = this.stage.getBoundingClientRect();
-      const pad = 48;
-      const scale = Math.min((r.width - pad * 2) / this.docW, (r.height - pad * 2) / this.docH, 1);
+      if (r.width <= 0 || r.height <= 0) return;
+      const pad = window.innerWidth <= 820 ? 12 : 44;
+      const scale = Math.min((r.width - pad * 2) / this.docW, (r.height - pad * 2) / this.docH, 1.5);
       this.view.scale = Math.max(0.1, scale);
       this.view.x = (r.width - this.docW * this.view.scale) / 2;
       this.view.y = (r.height - this.docH * this.view.scale) / 2;
@@ -430,12 +469,15 @@
       return out;
     }
 
-    /* --- Events --- */
+    /* --- Events (Desktop + Mobile Pinch Zoom & Pan) --- */
     _bindCoreEvents() {
       new ResizeObserver(() => this._resizeViewport()).observe(this.stage);
 
       let panning = false;
       let panStart = null;
+      const activePointers = new Map();
+      let pinch = null;
+      let gestureLock = false;
 
       const getPt = (e, raw = false) => {
         const rect = this.stage.getBoundingClientRect();
@@ -444,6 +486,7 @@
         const d = this.screenToDoc(sx, sy);
         let pt = {
           x: d.x, y: d.y, sx, sy,
+          pointerType: e.pointerType || 'mouse',
           pressure: e.pressure > 0 ? e.pressure : 0.5,
           shift: e.shiftKey, alt: e.altKey, ctrl: e.ctrlKey || e.metaKey, button: e.button
         };
@@ -451,9 +494,41 @@
         return pt;
       };
 
+      const startPinch = () => {
+        const pts = Array.from(activePointers.values());
+        if (pts.length < 2) return;
+        const [a, b] = pts;
+        const dist = Math.hypot(b.sx - a.sx, b.sy - a.sy) || 1;
+        const midX = (a.sx + b.sx) / 2;
+        const midY = (a.sy + b.sy) / 2;
+        pinch = {
+          dist,
+          docMid: this.screenToDoc(midX, midY),
+          scale: this.view.scale
+        };
+      };
+
       this.stage.addEventListener('pointerdown', e => {
         this.stage.setPointerCapture(e.pointerId);
         const pt = getPt(e, true);
+        activePointers.set(e.pointerId, { sx: pt.sx, sy: pt.sy });
+
+        // 2本指タッチ検出 → 進行中の描画をキャンセルしてピンチズーム＆パンへ移行
+        if (activePointers.size >= 2) {
+          if (this.pointer.down) {
+            this.pointer.down = false;
+            this.tempCtx.clearRect(0, 0, this.docW, this.docH);
+            this.previewFn = null;
+            this.render();
+          }
+          panning = false;
+          gestureLock = true;
+          startPinch();
+          return;
+        }
+
+        if (gestureLock) return;
+
         if (this.pointer.space || e.button === 1 || this.state.toolId === 'hand') {
           panning = true;
           panStart = { sx: pt.sx, sy: pt.sy, vx: this.view.x, vy: this.view.y };
@@ -470,19 +545,43 @@
 
       this.stage.addEventListener('pointermove', e => {
         const rawPt = getPt(e, true);
+        if (activePointers.has(e.pointerId)) {
+          activePointers.set(e.pointerId, { sx: rawPt.sx, sy: rawPt.sy });
+        }
+
+        // 2本指ピンチズーム＆パン更新
+        if (pinch && activePointers.size >= 2) {
+          const [a, b] = Array.from(activePointers.values());
+          const dist = Math.hypot(b.sx - a.sx, b.sy - a.sy) || 1;
+          const midX = (a.sx + b.sx) / 2;
+          const midY = (a.sy + b.sy) / 2;
+          const nextScale = Math.min(8, Math.max(0.1, pinch.scale * (dist / pinch.dist)));
+          this.view.scale = nextScale;
+          this.view.x = midX - pinch.docMid.x * nextScale;
+          this.view.y = midY - pinch.docMid.y * nextScale;
+          this._updateStatus();
+          this.render();
+          return;
+        }
+
         this._updateStatus(rawPt.x, rawPt.y);
+
         if (panning && panStart) {
           this.view.x = panStart.vx + (rawPt.sx - panStart.sx);
           this.view.y = panStart.vy + (rawPt.sy - panStart.sy);
           this.render();
           return;
         }
-        if (!this.pointer.down) return;
+        if (!this.pointer.down || gestureLock) return;
         const tool = this.tools.get(this.state.toolId);
         tool?.onMove?.(this, tool.useMiddleware ? getPt(e, false) : rawPt);
       });
 
       const endPointer = e => {
+        activePointers.delete(e.pointerId);
+        if (activePointers.size < 2) pinch = null;
+        if (activePointers.size === 0) gestureLock = false;
+
         if (panning) { panning = false; panStart = null; return; }
         if (!this.pointer.down) return;
         this.pointer.down = false;
