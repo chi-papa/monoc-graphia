@@ -7,10 +7,10 @@
     const wrap = document.createElement('div');
     wrap.className = 'top-group';
     wrap.innerHTML = `
-      <button class="btn" id="btn-undo" title="元に戻す (Ctrl+Z)">↶ 戻す</button>
-      <button class="btn" id="btn-redo" title="やり直す (Ctrl+Y)">↷ 進む</button>
+      <button class="btn" id="btn-undo" title="元に戻す (Ctrl+Z)">↶<span class="desktop-only"> 戻す</span></button>
+      <button class="btn" id="btn-redo" title="やり直す (Ctrl+Y)">↷<span class="desktop-only"> 進む</span></button>
       <div class="sep"></div>
-      <button class="btn" id="btn-fit" title="画面に合わせる (Ctrl+0)">全体表示</button>
+      <button class="btn" id="btn-fit" title="画面に合わせる (Ctrl+0)">⊞<span class="desktop-only"> 全体表示</span></button>
     `;
     core.mountSlot('slot-top-center', wrap);
 
@@ -30,12 +30,32 @@
 
   MG.plugins.RightPanelPlugin = function RightPanelPlugin(core) {
     const panel = document.getElementById('panel');
+    const backdrop = document.getElementById('panel-backdrop');
     const SWATCHES = [
       '#111111', '#4A4F59', '#9AA1AE', '#FFFFFF', '#E05A5A', '#F09A3E', '#E5C64B', '#4BB574',
       '#39A7B8', '#4D8DFF', '#7B61FF', '#D966B8', '#8C5E3C', '#2B3A4A', '#1F2937'
     ];
 
+    // Mobile drawer toggle button in topbar
+    const toggleBtn = document.createElement('button');
+    toggleBtn.className = 'btn primary mobile-only';
+    toggleBtn.id = 'btn-panel-toggle';
+    toggleBtn.textContent = '設定';
+    core.mountSlot('slot-top-right', toggleBtn);
+
+    const setPanelOpen = open => {
+      panel.classList.toggle('open', open);
+      backdrop.classList.toggle('open', open);
+    };
+    toggleBtn.onclick = () => setPanelOpen(!panel.classList.contains('open'));
+    backdrop.onclick = () => setPanelOpen(false);
+
     panel.innerHTML = `
+      <div class="panel-mobile-bar">
+        <span>設定・レイヤー</span>
+        <button class="btn" id="btn-panel-close">✕ 閉じる</button>
+      </div>
+
       <div class="sec" id="sec-brush">
         <div class="sec-head"><span>ブラシ / カラー</span></div>
         <div class="row-between">
@@ -87,6 +107,15 @@
       </div>
 
       <div class="sec">
+        <div class="sec-head"><span>キャンバスサイズ</span><span id="canvas-dim"></span></div>
+        <div class="size-presets" id="size-presets">
+          <button data-w="1080" data-h="1440">縦 3:4<br>1080×1440</button>
+          <button data-w="1080" data-h="1080">正方形 1:1<br>1080×1080</button>
+          <button data-w="1280" data-h="800">横 16:10<br>1280×800</button>
+        </div>
+      </div>
+
+      <div class="sec">
         <div class="sec-head"><span>ベクターオブジェクト</span><span id="vec-count">0</span></div>
         <div class="list" id="vec-list"></div>
       </div>
@@ -97,7 +126,10 @@
       </div>
     `;
 
-    const swBox = document.getElementById('brush-swatches');
+    const $ = id => document.getElementById(id);
+    $('btn-panel-close').onclick = () => setPanelOpen(false);
+
+    const swBox = $('brush-swatches');
     SWATCHES.forEach(hex => {
       const b = document.createElement('button');
       b.className = 'swatch';
@@ -106,7 +138,6 @@
       swBox.appendChild(b);
     });
 
-    const $ = id => document.getElementById(id);
     $('in-color').oninput = e => core.setState({ color: e.target.value });
     $('in-size').oninput = e => core.setState({ size: +e.target.value });
     $('in-op').oninput = e => {
@@ -122,6 +153,13 @@
       b.onclick = () => {
         core.setState({ shapeType: b.dataset.t });
         if (core.state.toolId !== 'shape') core.selectTool('shape');
+      };
+    });
+
+    document.querySelectorAll('#size-presets button').forEach(b => {
+      b.onclick = () => {
+        core.changeCanvasSize(+b.dataset.w, +b.dataset.h);
+        if (window.innerWidth <= 820) setPanelOpen(false);
       };
     });
 
@@ -185,6 +223,11 @@
       $('val-size').textContent = st.size + 'px';
       $('in-stab').value = Math.round(st.stabilizer * 100);
       $('val-stab').textContent = Math.round(st.stabilizer * 100) + '%';
+
+      $('canvas-dim').textContent = `${core.docW}×${core.docH}`;
+      document.querySelectorAll('#size-presets button').forEach(b => {
+        b.classList.toggle('active', +b.dataset.w === core.docW && +b.dataset.h === core.docH);
+      });
 
       document.querySelectorAll('#shape-types button').forEach(b => b.classList.toggle('active', b.dataset.t === st.shapeType));
 
