@@ -9,7 +9,7 @@
     wrap.innerHTML = `
       <button class="btn mobile-only" id="btn-file-menu">ファイル ▾</button>
       <div class="file-menu-items" id="file-menu-items">
-        <button class="btn" id="btn-new">新規</button>
+        <button class="btn" id="btn-home">ホーム</button>
         <button class="btn" id="btn-open" title="開く (Ctrl+O)">開く</button>
         <button class="btn" id="btn-save" title="上書き保存 (Ctrl+S)">上書き保存</button>
         <button class="btn" id="btn-save-as" title="新規保存 (Ctrl+Shift+S)">新規保存</button>
@@ -32,69 +32,6 @@
       if (!wrap.contains(e.target)) closeMenu();
     });
 
-    const serializeProject = () => JSON.stringify({
-      app: 'MONOC GRAPHIA',
-      version: 1,
-      width: core.docW,
-      height: core.docH,
-      bgColor: core.state.bgColor,
-      vectors: core.vectors,
-      layers: core.layers.map(l => ({
-        id: l.id,
-        name: l.name,
-        visible: l.visible,
-        opacity: l.opacity,
-        png: l.canvas.toDataURL('image/png')
-      }))
-    });
-
-    const loadProjectJson = async (text, name, handle = null) => {
-      const data = JSON.parse(text);
-      if (!data || !Array.isArray(data.layers)) throw new Error('無効なプロジェクトファイルです');
-      core.docW = data.width || 1280;
-      core.docH = data.height || 800;
-      core.tempCanvas.width = core.docW;
-      core.tempCanvas.height = core.docH;
-      core.state.bgColor = data.bgColor || '#FFFFFF';
-
-      const restored = [];
-      for (const sl of data.layers) {
-        const c = core._makeCanvas(core.docW, core.docH);
-        const ctx = c.getContext('2d', { willReadFrequently: true });
-        if (sl.png) {
-          await new Promise((res, rej) => {
-            const img = new Image();
-            img.onload = () => { ctx.drawImage(img, 0, 0); res(); };
-            img.onerror = rej;
-            img.src = sl.png;
-          });
-        }
-        restored.push({
-          id: sl.id,
-          name: sl.name,
-          visible: sl.visible !== false,
-          opacity: sl.opacity ?? 1,
-          canvas: c,
-          ctx
-        });
-      }
-
-      core.layers = restored;
-      core.vectors = Array.isArray(data.vectors) ? data.vectors : [];
-      core.state.activeLayerId = restored[0]?.id || null;
-      core.state.selectedVectorId = null;
-      core.state.fileName = name;
-      core.state.fileHandle = handle;
-      core.history = [];
-      core.historyIndex = -1;
-      core.pushHistory(false);
-      core.setDirty(false);
-      core.fitView();
-      core.emit('doc:change');
-      core.emit('state:change', core.state);
-      core.toast(`開きました: ${name}`);
-    };
-
     const downloadBlob = (blob, filename) => {
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -112,7 +49,7 @@
 
     const saveAs = async () => {
       closeMenu();
-      const json = serializeProject();
+      const json = JSON.stringify(core.exportProjectData());
       if (window.showSaveFilePicker) {
         try {
           const handle = await window.showSaveFilePicker({
@@ -123,6 +60,7 @@
           core.state.fileHandle = handle;
           core.state.fileName = handle.name;
           core.setDirty(false);
+          core.emit('project:saved');
           core.toast(`新規保存しました: ${handle.name}`);
           return;
         } catch (e) {
@@ -134,6 +72,7 @@
       downloadBlob(new Blob([json], { type: 'application/json' }), finalName);
       core.state.fileName = finalName;
       core.setDirty(false);
+      core.emit('project:saved');
       core.toast(`ダウンロード保存しました: ${finalName}`);
     };
 
@@ -141,8 +80,9 @@
       closeMenu();
       if (core.state.fileHandle) {
         try {
-          await writeToHandle(core.state.fileHandle, serializeProject());
+          await writeToHandle(core.state.fileHandle, JSON.stringify(core.exportProjectData()));
           core.setDirty(false);
+          core.emit('project:saved');
           core.toast(`上書き保存しました: ${core.state.fileName}`);
           return;
         } catch (e) {
@@ -161,7 +101,10 @@
             types: [{ description: 'MONOC GRAPHIA Project', accept: { 'application/json': ['.mgraph'] } }]
           });
           const file = await handle.getFile();
-          await loadProjectJson(await file.text(), handle.name, handle);
+          const data = JSON.parse(await file.text());
+          core.state.projectId = 'P_' + Date.now();
+          await core.importProjectData(data, handle.name, handle);
+          core.emit('project:loaded');
           return;
         } catch (e) {
           if (e.name === 'AbortError') return;
@@ -174,24 +117,17 @@
       const f = e.target.files[0];
       if (!f) return;
       try {
-        await loadProjectJson(await f.text(), f.name, null);
-      } catch (err) {
+        const data = JSON.parse(await f.text());
+        core.state.projectId = 'P_' + Date.now();
+        await core.importProjectData(data, f.name, null);
+        core.emit('project:loaded');
+      } catch {
         core.toast('読み込みに失敗しました');
       }
       e.target.value = '';
     };
 
-    wrap.querySelector('#btn-new').onclick = () => {
-      closeMenu();
-      if (core.state.dirty && !confirm('未保存の変更があります。新規キャンバスを作成しますか？')) return;
-      const rec = MG.PaintKernel.getRecommendedSize();
-      core.state.fileHandle = null;
-      core.state.fileName = '無題.mgraph';
-      core._initDocument(rec.w, rec.h, false);
-      core.fitView();
-      core.toast(`新規作成 (${rec.w}×${rec.h})`);
-    };
-
+    wrap.querySelector('#btn-home').onclick = () => { closeMenu(); core.emit('home:open'); };
     wrap.querySelector('#btn-open').onclick = openFile;
     wrap.querySelector('#btn-save').onclick = saveOverwrite;
     wrap.querySelector('#btn-save-as').onclick = saveAs;
@@ -205,6 +141,8 @@
         core.toast(`PNGを書き出しました: ${base}.png`);
       }, 'image/png');
     };
+
+    core.on('file:request-open', openFile);
 
     window.addEventListener('keydown', e => {
       if (!(e.ctrlKey || e.metaKey)) return;
