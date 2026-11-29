@@ -61,6 +61,36 @@
         c.render();
       }
     });
+
+    /* --- シェイプ種類クイック切替バー（◇ツール選択時） --- */
+    const shapeBar = document.createElement('div');
+    shapeBar.className = 'mg-float-bar';
+    shapeBar.id = 'mg-shape-quickbar';
+    shapeBar.innerHTML = `
+      <button class="mg-qbtn active" data-st="rect">□ 四角</button>
+      <button class="mg-qbtn" data-st="tri">△ 三角</button>
+      <button class="mg-qbtn" data-st="circle">〇 円</button>
+      <button class="mg-qbtn" data-st="line">／ 線</button>
+      <button class="mg-qbtn" data-st="star">☆ 星</button>
+    `;
+    ['pointerdown', 'pointermove', 'pointerup', 'click', 'touchstart'].forEach(ev => {
+      shapeBar.addEventListener(ev, e => e.stopPropagation());
+    });
+    core.stage.appendChild(shapeBar);
+
+    shapeBar.querySelectorAll('[data-st]').forEach(btn => {
+      btn.onclick = () => core.setState({ shapeType: btn.dataset.st });
+    });
+
+    const syncShapeBar = () => {
+      const show = core.state.toolId === 'shape';
+      shapeBar.classList.toggle('show', show);
+      shapeBar.querySelectorAll('[data-st]').forEach(b => {
+        b.classList.toggle('active', b.dataset.st === core.state.shapeType);
+      });
+    };
+    core.on('state:change', syncShapeBar);
+    syncShapeBar();
   };
 
   MG.plugins.SelectPlugin = function SelectPlugin(core) {
@@ -105,10 +135,28 @@
         const v = core.vectors[i];
         if (!v.visible) continue;
         const l = toLocal(v, x, y);
-        const pad = (isTouch ? 16 : Math.max(6, (v.strokeWidth || 0) / 2)) / core.view.scale;
+        const pad = (isTouch ? 18 : Math.max(6, (v.strokeWidth || 0) / 2)) / core.view.scale;
         if (Math.abs(l.x) <= v.w / 2 + pad && Math.abs(l.y) <= v.h / 2 + pad) return v;
       }
       return null;
+    };
+
+    const deleteSelected = () => {
+      const v = core.getSelectedVector();
+      if (!v) return;
+      core.vectors = core.vectors.filter(o => o.id !== v.id);
+      core.setState({ selectedVectorId: null });
+      core.pushHistory(true);
+      core.emit('doc:change');
+      core.toast('シェイプを削除しました');
+    };
+
+    const duplicateSelected = () => {
+      const v = core.getSelectedVector();
+      if (!v) return;
+      const copy = Object.assign({}, v, { x: v.x + 24, y: v.y + 24 });
+      delete copy.id;
+      core.addVector(copy, true);
     };
 
     core.registerTool({
@@ -116,7 +164,7 @@
       onDown(c, pt) {
         changed = false;
         const isTouch = pt.pointerType === 'touch';
-        const hitRadius = isTouch ? 18 : 10;
+        const hitRadius = isTouch ? 20 : 10;
         const sel = c.getSelectedVector();
         if (sel) {
           const hitH = getHandles(sel).find(h => Math.hypot(h.sx - pt.sx, h.sy - pt.sy) <= hitRadius);
@@ -172,6 +220,50 @@
       }
     });
 
+    /* --- シェイプ選択時のスマホ向けクイック操作バー（削除・複製・前後・焼込） --- */
+    const selBar = document.createElement('div');
+    selBar.className = 'mg-float-bar';
+    selBar.id = 'mg-select-quickbar';
+    selBar.innerHTML = `
+      <button class="mg-qbtn" id="mg-q-dup">複製</button>
+      <button class="mg-qbtn" id="mg-q-front">前面</button>
+      <button class="mg-qbtn" id="mg-q-back">背面</button>
+      <button class="mg-qbtn" id="mg-q-raster" title="手描きレイヤーに結合して消しゴムで消せるようにする">焼込</button>
+      <div class="mg-qsep"></div>
+      <button class="mg-qbtn danger" id="mg-q-del">🗑 削除</button>
+    `;
+    ['pointerdown', 'pointermove', 'pointerup', 'click', 'touchstart'].forEach(ev => {
+      selBar.addEventListener(ev, e => e.stopPropagation());
+    });
+    core.stage.appendChild(selBar);
+
+    selBar.querySelector('#mg-q-dup').onclick = duplicateSelected;
+    selBar.querySelector('#mg-q-front').onclick = () => {
+      const v = core.getSelectedVector(); if (!v) return;
+      core.vectors = core.vectors.filter(o => o.id !== v.id);
+      core.vectors.push(v);
+      core.pushHistory(true); core.emit('doc:change'); core.render();
+    };
+    selBar.querySelector('#mg-q-back').onclick = () => {
+      const v = core.getSelectedVector(); if (!v) return;
+      core.vectors = core.vectors.filter(o => o.id !== v.id);
+      core.vectors.unshift(v);
+      core.pushHistory(true); core.emit('doc:change'); core.render();
+    };
+    selBar.querySelector('#mg-q-raster').onclick = () => {
+      const v = core.getSelectedVector(); if (v) core.rasterizeVector(v.id);
+    };
+    selBar.querySelector('#mg-q-del').onclick = deleteSelected;
+
+    const syncSelBar = () => {
+      const v = core.getSelectedVector();
+      const show = !!v && core.state.toolId === 'select';
+      selBar.classList.toggle('show', show);
+    };
+    core.on('state:change', syncSelBar);
+    core.on('doc:change', syncSelBar);
+    syncSelBar();
+
     core.on('render:overlay', ctx => {
       const v = core.getSelectedVector();
       if (!v || !v.visible) return;
@@ -214,15 +306,10 @@
       if (!v) return;
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
-        core.vectors = core.vectors.filter(o => o.id !== v.id);
-        core.setState({ selectedVectorId: null });
-        core.pushHistory(true);
-        core.emit('doc:change');
+        deleteSelected();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
         e.preventDefault();
-        const copy = Object.assign({}, v, { x: v.x + 20, y: v.y + 20 });
-        delete copy.id;
-        core.addVector(copy, true);
+        duplicateSelected();
       } else if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
         e.preventDefault();
         const step = e.shiftKey ? 10 : 1;
